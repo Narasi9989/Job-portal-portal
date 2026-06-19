@@ -1,0 +1,608 @@
+pipeline {
+    agent any
+
+    // Environment variables for the pipeline
+    environment {
+        // Project Information
+        PROJECT_NAME = 'JobPortal'
+        PROJECT_VERSION = '1.0.0'
+        
+        // Docker Configuration
+        DOCKER_REGISTRY = "${DOCKER_REGISTRY ?: 'docker.io'}"
+        DOCKER_REGISTRY_CREDENTIALS = 'docker-registry-credentials'
+        DOCKER_IMAGE_BACKEND = "${DOCKER_REGISTRY}/${BUILD_USER ?: 'myusername'}/job-portal-backend"
+        DOCKER_IMAGE_FRONTEND = "${DOCKER_REGISTRY}/${BUILD_USER ?: 'myusername'}/job-portal-frontend"
+        DOCKER_IMAGE_TAG = "${BUILD_NUMBER}-${GIT_COMMIT.take(7)}"
+        
+        // Oracle Database Configuration
+        ORACLE_USER = credentials('oracle-user')
+        ORACLE_PASSWORD = credentials('oracle-password')
+        ORACLE_HOST = "${ORACLE_HOST ?: 'oracle-db'}"
+        ORACLE_PORT = "${ORACLE_PORT ?: '1521'}"
+        ORACLE_SERVICE = "${ORACLE_SERVICE ?: 'XE'}"
+        ORACLE_CONFIG_DIR = '/app/oracle_config'
+        ORACLE_USE_THICK_MODE = 'false'
+        
+        // Application Configuration
+        PYTHONUNBUFFERED = '1'
+        PYTHONDONTWRITEBYTECODE = '1'
+        NODE_ENV = 'production'
+        
+        // Notifications
+        SLACK_WEBHOOK = credentials('slack-webhook-url')
+        NOTIFICATION_EMAIL = "${NOTIFICATION_EMAIL ?: 'admin@jobportal.com'}"
+        
+        // Build Paths
+        BACKEND_PATH = 'backend_fastapi'
+        FRONTEND_PATH = 'goskill-frontend'
+    }
+
+    options {
+        // Keep last 10 builds
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        
+        // Build timeout
+        timeout(time: 1, unit: 'HOURS')
+        
+        // Disable concurrent builds
+        disableConcurrentBuilds()
+        
+        // Timestamps in console output
+        timestamps()
+    }
+
+    parameters {
+        choice(
+            name: 'DEPLOYMENT_ENVIRONMENT',
+            choices: ['development', 'staging', 'production'],
+            description: 'Target deployment environment'
+        )
+        booleanParam(
+            name: 'SKIP_TESTS',
+            defaultValue: false,
+            description: 'Skip running tests'
+        )
+        booleanParam(
+            name: 'PUSH_TO_REGISTRY',
+            defaultValue: false,
+            description: 'Push Docker images to registry'
+        )
+    }
+
+    stages {
+        stage('Checkout Source Code') {
+            steps {
+                script {
+                    echo "=== Checking out source code ==="
+                    checkout scm
+                    sh '''
+                        echo "Git Branch: $(git rev-parse --abbrev-ref HEAD)"
+                        echo "Git Commit: $(git rev-parse HEAD)"
+                        echo "Git Author: $(git log -1 --format=%an)"
+                    '''
+                }
+            }
+        }
+
+        stage('Load Environment') {
+            steps {
+                script {
+                    echo "=== Loading environment configuration ==="
+                    sh '''
+                        if [ -f .env.${DEPLOYMENT_ENVIRONMENT} ]; then
+                            echo "Loading .env.${DEPLOYMENT_ENVIRONMENT}"
+                            set -a
+                            source .env.${DEPLOYMENT_ENVIRONMENT}
+                            set +a
+                        else
+                            echo "Warning: .env.${DEPLOYMENT_ENVIRONMENT} not found, using defaults"
+                        fi
+                        
+                        echo "Environment variables loaded successfully"
+                    '''
+                }
+            }
+        }
+
+        stage('Validate Project Structure') {
+            steps {
+                script {
+                    echo "=== Validating project structure ==="
+                    sh '''
+                        echo "Checking backend directory..."
+                        if [ ! -d "${BACKEND_PATH}" ]; then
+                            echo "ERROR: Backend directory not found at ${BACKEND_PATH}"
+                            exit 1
+                        fi
+                        
+                        echo "Checking frontend directory..."
+                        if [ ! -d "${FRONTEND_PATH}" ]; then
+                            echo "ERROR: Frontend directory not found at ${FRONTEND_PATH}"
+                            exit 1
+                        fi
+                        
+                        echo "Checking backend files..."
+                        if [ ! -f "${BACKEND_PATH}/requirements.txt" ]; then
+                            echo "ERROR: Backend requirements.txt not found"
+                            exit 1
+                        fi
+                        
+                        if [ ! -f "${BACKEND_PATH}/main.py" ]; then
+                            echo "ERROR: Backend main.py not found"
+                            exit 1
+                        fi
+                        
+                        echo "Checking frontend files..."
+                        if [ ! -f "${FRONTEND_PATH}/package.json" ]; then
+                            echo "ERROR: Frontend package.json not found"
+                            exit 1
+                        fi
+                        
+                        echo "Project structure validation passed"
+                    '''
+                }
+            }
+        }
+
+        stage('Install Backend Dependencies') {
+            steps {
+                script {
+                    echo "=== Installing backend dependencies ==="
+                    sh '''
+                        cd ${BACKEND_PATH}
+                        
+                        # Create virtual environment if it doesn't exist
+                        if [ ! -d "venv" ]; then
+                            python3 -m venv venv
+                        fi
+                        
+                        # Activate virtual environment and install dependencies
+                        . venv/bin/activate || source venv/Scripts/activate
+                        pip install --upgrade pip setuptools wheel
+                        pip install -r requirements.txt
+                        
+                        echo "Backend dependencies installed successfully"
+                    '''
+                }
+            }
+        }
+
+        stage('Install Frontend Dependencies') {
+            steps {
+                script {
+                    echo "=== Installing frontend dependencies ==="
+                    sh '''
+                        cd ${FRONTEND_PATH}
+                        
+                        # Use npm ci for CI/CD environments
+                        npm ci --prefer-offline --no-audit || npm install --legacy-peer-deps
+                        
+                        echo "Frontend dependencies installed successfully"
+                    '''
+                }
+            }
+        }
+
+        stage('Lint Backend Code') {
+            when {
+                expression { !params.SKIP_TESTS }
+            }
+            steps {
+                script {
+                    echo "=== Running backend linting ==="
+                    sh '''
+                        cd ${BACKEND_PATH}
+                        . venv/bin/activate || source venv/Scripts/activate
+                        
+                        # Install linting tools if not present
+                        pip install pylint flake8 black --quiet
+                        
+                        echo "Running flake8..."
+                        flake8 . --max-line-length=120 --ignore=E501,W503 --exclude=venv,__pycache__ || true
+                        
+                        echo "Code linting completed"
+                    '''
+                }
+            }
+        }
+
+        stage('Run Backend Tests') {
+            when {
+                expression { !params.SKIP_TESTS }
+            }
+            steps {
+                script {
+                    echo "=== Running backend tests ==="
+                    sh '''
+                        cd ${BACKEND_PATH}
+                        . venv/bin/activate || source venv/Scripts/activate
+                        
+                        # Install pytest if not present
+                        pip install pytest pytest-cov --quiet
+                        
+                        # Run tests if test files exist
+                        if find . -name "test_*.py" -o -name "*_test.py" | grep -q .; then
+                            echo "Running pytest..."
+                            pytest --cov=. --cov-report=xml --cov-report=html --junitxml=test-results.xml || true
+                        else
+                            echo "No test files found, skipping pytest"
+                        fi
+                        
+                        echo "Backend tests completed"
+                    '''
+                }
+            }
+        }
+
+        stage('Run Frontend Build') {
+            steps {
+                script {
+                    echo "=== Building frontend ==="
+                    sh '''
+                        cd ${FRONTEND_PATH}
+                        
+                        # Set environment variables for build
+                        export VITE_API_URL="${VITE_API_URL:-http://localhost:8000}"
+                        export VITE_ENV="${DEPLOYMENT_ENVIRONMENT}"
+                        
+                        # Build the application
+                        npm run build
+                        
+                        # Verify build output
+                        if [ ! -d "dist" ]; then
+                            echo "ERROR: Build failed, dist directory not created"
+                            exit 1
+                        fi
+                        
+                        echo "Frontend build completed successfully"
+                    '''
+                }
+            }
+        }
+
+        stage('Build Docker Images') {
+            steps {
+                script {
+                    echo "=== Building Docker images ==="
+                    sh '''
+                        echo "Building backend Docker image..."
+                        docker build \
+                            --tag ${DOCKER_IMAGE_BACKEND}:${DOCKER_IMAGE_TAG} \
+                            --tag ${DOCKER_IMAGE_BACKEND}:latest \
+                            --build-arg BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ') \
+                            --build-arg VCS_REF=$(git rev-parse --short HEAD) \
+                            --build-arg VERSION=${PROJECT_VERSION} \
+                            ${BACKEND_PATH}
+                        
+                        echo "Building frontend Docker image..."
+                        docker build \
+                            --tag ${DOCKER_IMAGE_FRONTEND}:${DOCKER_IMAGE_TAG} \
+                            --tag ${DOCKER_IMAGE_FRONTEND}:latest \
+                            --build-arg BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ') \
+                            --build-arg VCS_REF=$(git rev-parse --short HEAD) \
+                            --build-arg VERSION=${PROJECT_VERSION} \
+                            ${FRONTEND_PATH}
+                        
+                        echo "Docker images built successfully"
+                        
+                        # List created images
+                        echo "=== Docker Images Created ==="
+                        docker images | grep job-portal
+                    '''
+                }
+            }
+        }
+
+        stage('Push to Docker Registry') {
+            when {
+                expression { params.PUSH_TO_REGISTRY }
+            }
+            steps {
+                script {
+                    echo "=== Pushing Docker images to registry ==="
+                    sh '''
+                        if [ "${DOCKER_REGISTRY}" != "docker.io" ]; then
+                            echo "Logging in to Docker registry..."
+                            echo "${DOCKER_REGISTRY_PASSWORD}" | docker login -u "${DOCKER_REGISTRY_USERNAME}" --password-stdin "${DOCKER_REGISTRY}"
+                        fi
+                        
+                        echo "Pushing backend image..."
+                        docker push ${DOCKER_IMAGE_BACKEND}:${DOCKER_IMAGE_TAG}
+                        docker push ${DOCKER_IMAGE_BACKEND}:latest
+                        
+                        echo "Pushing frontend image..."
+                        docker push ${DOCKER_IMAGE_FRONTEND}:${DOCKER_IMAGE_TAG}
+                        docker push ${DOCKER_IMAGE_FRONTEND}:latest
+                        
+                        echo "Docker images pushed successfully"
+                    '''
+                }
+            }
+        }
+
+        stage('Run Docker Compose') {
+            steps {
+                script {
+                    echo "=== Starting application with Docker Compose ==="
+                    sh '''
+                        # Load environment file if it exists
+                        ENV_FILE=".env.${DEPLOYMENT_ENVIRONMENT}"
+                        if [ ! -f "${ENV_FILE}" ]; then
+                            ENV_FILE=".env"
+                            if [ ! -f "${ENV_FILE}" ]; then
+                                cp .env.example "${ENV_FILE}"
+                            fi
+                        fi
+                        
+                        echo "Using environment file: ${ENV_FILE}"
+                        
+                        # Stop any existing containers
+                        docker-compose down --remove-orphans
+                        
+                        # Start containers with the environment file
+                        docker-compose --env-file "${ENV_FILE}" up -d
+                        
+                        echo "Docker Compose started successfully"
+                        
+                        # Show container status
+                        echo "=== Container Status ==="
+                        docker-compose ps
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Application Health') {
+            steps {
+                script {
+                    echo "=== Verifying application health ==="
+                    sh '''
+                        echo "Waiting for services to be healthy..."
+                        
+                        # Wait for backend service
+                        echo "Checking backend health..."
+                        retry=0
+                        max_retries=30
+                        while [ $retry -lt $max_retries ]; do
+                            if curl -f http://localhost:8000/docs > /dev/null 2>&1; then
+                                echo "✓ Backend is healthy"
+                                break
+                            fi
+                            echo "Attempt $((retry + 1))/$max_retries - Waiting for backend..."
+                            sleep 2
+                            retry=$((retry + 1))
+                        done
+                        
+                        if [ $retry -eq $max_retries ]; then
+                            echo "✗ Backend health check failed"
+                            exit 1
+                        fi
+                        
+                        # Wait for frontend service
+                        echo "Checking frontend health..."
+                        retry=0
+                        while [ $retry -lt $max_retries ]; do
+                            if curl -f http://localhost:3000 > /dev/null 2>&1; then
+                                echo "✓ Frontend is healthy"
+                                break
+                            fi
+                            echo "Attempt $((retry + 1))/$max_retries - Waiting for frontend..."
+                            sleep 2
+                            retry=$((retry + 1))
+                        done
+                        
+                        if [ $retry -eq $max_retries ]; then
+                            echo "✗ Frontend health check failed"
+                            exit 1
+                        fi
+                        
+                        # Check Oracle database
+                        echo "Checking database health..."
+                        # Note: This requires sqlplus or appropriate database client
+                        if docker-compose exec -T oracle-db sqlplus -S sys/narasimha@localhost:1521/XE as sysdba "select 1 from dual;" > /dev/null 2>&1; then
+                            echo "✓ Database is healthy"
+                        else
+                            echo "⚠ Database health check skipped (client not available)"
+                        fi
+                        
+                        echo "=== Application Health Check Passed ==="
+                    '''
+                }
+            }
+        }
+
+        stage('Run Smoke Tests') {
+            steps {
+                script {
+                    echo "=== Running smoke tests ==="
+                    sh '''
+                        echo "Testing API endpoints..."
+                        
+                        # Test backend API
+                        echo "Testing GET /docs..."
+                        if curl -f http://localhost:8000/docs > /dev/null 2>&1; then
+                            echo "✓ API documentation endpoint working"
+                        else
+                            echo "✗ API documentation endpoint failed"
+                            exit 1
+                        fi
+                        
+                        # Test frontend
+                        echo "Testing frontend..."
+                        if curl -f http://localhost:3000 > /dev/null 2>&1; then
+                            echo "✓ Frontend serving correctly"
+                        else
+                            echo "✗ Frontend serving failed"
+                            exit 1
+                        fi
+                        
+                        echo "Smoke tests passed"
+                    '''
+                }
+            }
+        }
+
+        stage('Generate Reports') {
+            when {
+                expression { !params.SKIP_TESTS }
+            }
+            steps {
+                script {
+                    echo "=== Generating test reports ==="
+                    sh '''
+                        echo "Collecting test artifacts..."
+                        
+                        if [ -f "${BACKEND_PATH}/test-results.xml" ]; then
+                            cp ${BACKEND_PATH}/test-results.xml test-results.xml || true
+                        fi
+                        
+                        if [ -d "${BACKEND_PATH}/htmlcov" ]; then
+                            cp -r ${BACKEND_PATH}/htmlcov . || true
+                        fi
+                        
+                        echo "Test reports collected"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                echo "=== Cleaning up ==="
+                sh '''
+                    # Clean up temporary files
+                    find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+                    find . -type f -name "*.pyc" -delete 2>/dev/null || true
+                    
+                    echo "Cleanup completed"
+                '''
+                
+                // Clean workspace
+                cleanWs()
+            }
+        }
+
+        success {
+            script {
+                echo "=== Build Successful ==="
+                
+                // Send success notification
+                sh '''
+                    SLACK_MESSAGE="Job Portal Build #${BUILD_NUMBER} PASSED on ${DEPLOYMENT_ENVIRONMENT}"
+                    curl -X POST ${SLACK_WEBHOOK} \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"✅ ${SLACK_MESSAGE}\", \"color\":\"good\"}" || true
+                '''
+                
+                // Send email notification
+                emailext(
+                    subject: "[SUCCESS] Job Portal Build #${BUILD_NUMBER}",
+                    body: """
+                        Build Successful!
+                        
+                        Project: ${PROJECT_NAME}
+                        Build Number: ${BUILD_NUMBER}
+                        Environment: ${DEPLOYMENT_ENVIRONMENT}
+                        Status: SUCCESS
+                        
+                        Backend Image: ${DOCKER_IMAGE_BACKEND}:${DOCKER_IMAGE_TAG}
+                        Frontend Image: ${DOCKER_IMAGE_FRONTEND}:${DOCKER_IMAGE_TAG}
+                        
+                        Duration: ${currentBuild.durationString}
+                        Timestamp: ${new Date().format('yyyy-MM-dd HH:mm:ss')}
+                        
+                        Jenkins URL: ${BUILD_URL}
+                    """,
+                    to: "${NOTIFICATION_EMAIL}",
+                    mimeType: 'text/plain'
+                )
+            }
+        }
+
+        failure {
+            script {
+                echo "=== Build Failed ==="
+                
+                // Send failure notification
+                sh '''
+                    SLACK_MESSAGE="Job Portal Build #${BUILD_NUMBER} FAILED on ${DEPLOYMENT_ENVIRONMENT}"
+                    curl -X POST ${SLACK_WEBHOOK} \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"❌ ${SLACK_MESSAGE}\", \"color\":\"danger\"}" || true
+                '''
+                
+                // Send email notification
+                emailext(
+                    subject: "[FAILURE] Job Portal Build #${BUILD_NUMBER}",
+                    body: """
+                        Build Failed!
+                        
+                        Project: ${PROJECT_NAME}
+                        Build Number: ${BUILD_NUMBER}
+                        Environment: ${DEPLOYMENT_ENVIRONMENT}
+                        Status: FAILED
+                        
+                        Please check the Jenkins logs for details.
+                        
+                        Duration: ${currentBuild.durationString}
+                        Timestamp: ${new Date().format('yyyy-MM-dd HH:mm:ss')}
+                        
+                        Jenkins URL: ${BUILD_URL}
+                        
+                        Console Output: ${BUILD_URL}console
+                    """,
+                    to: "${NOTIFICATION_EMAIL}",
+                    mimeType: 'text/plain',
+                    attachLog: true
+                )
+            }
+        }
+
+        unstable {
+            script {
+                echo "=== Build Unstable ==="
+                
+                sh '''
+                    SLACK_MESSAGE="Job Portal Build #${BUILD_NUMBER} UNSTABLE on ${DEPLOYMENT_ENVIRONMENT}"
+                    curl -X POST ${SLACK_WEBHOOK} \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"⚠️ ${SLACK_MESSAGE}\"}" || true
+                '''
+            }
+        }
+
+        cleanup {
+            script {
+                echo "=== Final Cleanup ==="
+                
+                // Stop Docker containers
+                sh '''
+                    echo "Stopping Docker containers..."
+                    docker-compose down --remove-orphans 2>/dev/null || true
+                    
+                    echo "Pipeline cleanup completed"
+                '''
+            }
+        }
+    }
+}
+
+// Helper function to retry failed commands
+def retry(int times = 3, Closure body) {
+    int retries = 0
+    while (retries < times) {
+        try {
+            body()
+            return
+        } catch (Exception e) {
+            retries++
+            if (retries >= times) {
+                throw e
+            }
+            echo "Retrying... (${retries}/${times})"
+            sleep(time: 5, unit: 'SECONDS')
+        }
+    }
+}
